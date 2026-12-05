@@ -1,340 +1,539 @@
-import tkinter as tk
-from tkinter import ttk, messagebox
-import serial
-import serial.tools.list_ports
-import threading
+"""
+GUI para el control PID de velocidad de un motor DC (Arduino UNO + L298N).
+
+Se comunica con el sketch pid_motor.ino por serial:
+    SET RPM|KP|KI|KD <valor>    -> "OK <PARAM> <valor>"
+    READ ALL                    -> "ALL SP=.. RPM=.. KP=.. ..."
+    STOP                        -> "OK STOP"
+    Stream continuo             -> "DATA,<ms>,<setpoint>,<rpm>,<pwm>,<error>"
+
+Requisitos:
+    pip install pyserial matplotlib
+
+Uso:
+    python gui_pid_motor.py
+"""
+
+import csv
 import queue
+import threading
 import time
 from collections import deque
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
 
+import serial
+import serial.tools.list_ports
+
+import matplotlib
+matplotlib.use("TkAgg")
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 
-# =====================================================================
-# CONFIGURACIÓN (ajustada al sketch "PID RPM (L298N canal B)")
-# =====================================================================
-CONFIG = {
-    "titulo_ventana": "Control de Velocidad PID - Motor DC",
-    "baudrate": 115200,           # Serial.begin(115200) en Arduino
-
-    # Rango del eje Y (RPM). Si "autoescala" es True, el máximo se ajusta solo.
-    "rpm_min": 0,
-    "rpm_max": 300,
-    "autoescala": True,
-
-    "max_muestras_grafica": 200,  # con Ts = 10 ms -> ~5 s visibles
-    "refresco_ui_ms": 50,         # cada cuánto se redibuja la gráfica
-}
-# =====================================================================
+BAUDRATE = 115200
+WINDOW_S = 20.0          # Segundos visibles en la grafica
+MAX_POINTS = 5000        # Puntos guardados en memoria
+PLOT_REFRESH_MS = 100    # Refresco de la grafica
+RPM_MAX = 800.0
+Y_RANGE = 200.0          # La grafica de RPM muestra centro +- Y_RANGE
+Y_CENTER_WINDOW_S = 0.5  # El centro es el promedio de las RPM de este ultimo tramo
+Y_FOLLOW_ALPHA = 0.25    # Suavizado del seguimiento (0..1, 1 = sin suavizar)
+ERR_RANGE = 20.0         # Eje Y fijo de la grafica de error: +-ERR_RANGE
 
 
-def parsear_telemetria(linea):
-    """Convierte 'SP:400.00,RPM:395.12,PWM:120' en (sp, rpm, pwm). Si no es telemetría, None."""
-    if not linea.startswith("SP:"):
-        return None
-    try:
-        campos = dict(parte.split(":", 1) for parte in linea.split(","))
-        return float(campos["SP"]), float(campos["RPM"]), int(float(campos["PWM"]))
-    except (ValueError, KeyError):
-        return None
+class SerialWorker:
+    """Hilo que lee lineas del puerto serial y las pone en una cola."""
 
+    def __init__(self):
+        self.ser = None
+        self.rx_queue = queue.Queue()
+        self._thread = None
+        self._running = False
+        self._lock = threading.Lock()
 
-class InterfazPID:
-    def __init__(self, root):
-        self.root = root
-        self.root.title(CONFIG["titulo_ventana"])
-        self.root.geometry("780x580")
-        self.root.resizable(False, False)
+    @property
+    def connected(self):
+        return self.ser is not None and self.ser.is_open
 
-        self.conexion_serial = None
-        self.leyendo = False
-        self.motor_activo = False
-        self.cola = queue.Queue()
+    def connect(self, port, baud=BAUDRATE):
+        self.ser = serial.Serial(port, baud, timeout=0.1)
+        # Abrir el puerto reinicia el Arduino UNO: esperar a que arranque
+        time.sleep(2.0)
+        self.ser.reset_input_buffer()
+        self._running = True
+        self._thread = threading.Thread(target=self._read_loop, daemon=True)
+        self._thread.start()
 
-        n = CONFIG["max_muestras_grafica"]
-        self.datos_rpm = deque([0.0] * n, maxlen=n)
-        self.datos_setpoint = deque([0.0] * n, maxlen=n)
-
-        self._construir_ui()
-        self._actualizar_puertos()
-
-        self.root.protocol("WM_DELETE_WINDOW", self._al_cerrar)
-        self.root.after(CONFIG["refresco_ui_ms"], self._procesar_cola)
-
-    # ------------------------------------------------------------------
-    # UI
-    # ------------------------------------------------------------------
-    def _construir_ui(self):
-        frame_superior = ttk.Frame(self.root, padding=10)
-        frame_superior.pack(fill="x")
-
-        # --- Botones Run / Stop ---
-        frame_botones = ttk.Frame(frame_superior)
-        frame_botones.pack(side="left", padx=(10, 25), anchor="n")
-
-        self.btn_run = tk.Button(
-            frame_botones, text="Run motor", bg="#e74c3c", fg="white",
-            font=("Arial", 10, "bold"), width=14, height=2,
-            command=self._arrancar_motor
-        )
-        self.btn_run.pack(pady=(15, 8))
-
-        self.btn_stop = tk.Button(
-            frame_botones, text="Stop motor", bg="#82c91e", fg="black",
-            font=("Arial", 10, "bold"), width=14, height=2,
-            command=self._detener_motor
-        )
-        self.btn_stop.pack(pady=5)
-
-        # --- Parámetros ---
-        frame_setting = ttk.LabelFrame(frame_superior, text="Setting", padding=10)
-        frame_setting.pack(side="left", fill="x", expand=True)
-
-        for col, texto in enumerate(["Set Speed (rpm)", "kP", "kI", "kD"]):
-            ttk.Label(frame_setting, text=texto).grid(row=0, column=col, padx=5, sticky="w")
-
-        # Valores iniciales = los que trae el sketch
-        self.entry_rpm = self._crear_entry(frame_setting, "100", 0, 15)
-        self.entry_kp = self._crear_entry(frame_setting, "0.5", 1, 12)
-        self.entry_ki = self._crear_entry(frame_setting, "0.05", 2, 12)
-        self.entry_kd = self._crear_entry(frame_setting, "0.0", 3, 12)
-
-        ttk.Label(frame_setting, text="Present speed (rpm)").grid(row=2, column=0, padx=5, sticky="w")
-        ttk.Label(frame_setting, text="PWM").grid(row=2, column=1, padx=5, sticky="w")
-
-        self.lbl_present_speed = ttk.Label(frame_setting, text="0.00",
-                                           font=("Consolas", 12, "bold"), foreground="#0052cc")
-        self.lbl_present_speed.grid(row=3, column=0, padx=5, sticky="w")
-
-        self.lbl_pwm = ttk.Label(frame_setting, text="0", font=("Consolas", 12, "bold"))
-        self.lbl_pwm.grid(row=3, column=1, padx=5, sticky="w")
-
-        # Puerto + conectar
-        frame_com = ttk.Frame(frame_setting)
-        frame_com.grid(row=4, column=0, columnspan=3, padx=5, pady=(10, 0), sticky="w")
-
-        ttk.Label(frame_com, text="Puerto:").pack(side="left", padx=(0, 4))
-        self.combo_puertos = ttk.Combobox(frame_com, state="readonly", width=12)
-        self.combo_puertos.pack(side="left", padx=2)
-        ttk.Button(frame_com, text="↻", width=3, command=self._actualizar_puertos).pack(side="left", padx=2)
-        self.btn_conectar = ttk.Button(frame_com, text="Conectar", width=12, command=self._toggle_conexion)
-        self.btn_conectar.pack(side="left", padx=2)
-
-        self.btn_send = ttk.Button(frame_setting, text="Send", width=12, command=self._enviar_parametros_pid)
-        self.btn_send.grid(row=3, column=3, padx=5, sticky="e")
-
-        # --- Gráfica ---
-        frame_grafica = ttk.Frame(self.root, padding=(15, 5, 15, 0))
-        frame_grafica.pack(fill="both", expand=True)
-
-        self.fig = Figure(figsize=(7.4, 3.3), dpi=100)
-        self.fig.patch.set_facecolor("#f0f0f0")
-        self.ax = self.fig.add_subplot(111)
-
-        x = range(CONFIG["max_muestras_grafica"])
-        self.linea_rpm, = self.ax.plot(x, list(self.datos_rpm), color="#0052cc",
-                                       linewidth=1.8, label="Present Speed (RPM)")
-        self.linea_sp, = self.ax.plot(x, list(self.datos_setpoint), color="#e74c3c",
-                                      linestyle="--", linewidth=1.2, label="Set Speed")
-
-        self.ax.set_xlim(0, CONFIG["max_muestras_grafica"] - 1)
-        self.ax.set_ylim(CONFIG["rpm_min"], CONFIG["rpm_max"])
-        self.ax.set_ylabel("rpm")
-        self.ax.set_xlabel("muestras")
-        self.ax.grid(True, linestyle="-", alpha=0.6)
-        self.ax.legend(loc="upper right", fontsize=8)
-        self.fig.tight_layout()
-
-        self.canvas = FigureCanvasTkAgg(self.fig, master=frame_grafica)
-        self.canvas.get_tk_widget().pack(fill="both", expand=True)
-
-        # --- Barra de estado (respuestas del Arduino) ---
-        self.lbl_estado = ttk.Label(self.root, text="Desconectado", anchor="w",
-                                    relief="sunken", padding=(6, 2))
-        self.lbl_estado.pack(fill="x", side="bottom")
-
-    def _crear_entry(self, padre, valor, columna, ancho):
-        e = ttk.Entry(padre, width=ancho)
-        e.insert(0, valor)
-        e.grid(row=1, column=columna, padx=5, pady=(2, 10))
-        return e
-
-    # ------------------------------------------------------------------
-    # Conexión serial
-    # ------------------------------------------------------------------
-    def _actualizar_puertos(self):
-        puertos = [p.device for p in serial.tools.list_ports.comports()]
-        self.combo_puertos["values"] = puertos
-        if puertos:
-            self.combo_puertos.current(0)
-
-    def _conectado(self):
-        return self.conexion_serial is not None and self.conexion_serial.is_open
-
-    def _toggle_conexion(self):
-        if self._conectado():
-            self._desconectar()
-            return
-
-        puerto = self.combo_puertos.get()
-        if not puerto:
-            messagebox.showwarning("Aviso", "Selecciona un puerto COM válido.")
-            return
-        try:
-            self.conexion_serial = serial.Serial(puerto, CONFIG["baudrate"], timeout=0.1)
-        except Exception as e:
-            messagebox.showerror("Error", f"No se pudo abrir {puerto}:\n{e}")
-            return
-
-        self.leyendo = True
-        threading.Thread(target=self._hilo_lectura, daemon=True).start()
-        self.btn_conectar.config(text="Desconectar")
-        self._estado(f"Conectado a {puerto}, esperando reinicio del Arduino...")
-
-        # Abrir el puerto reinicia el Arduino: esperar ~2 s y activar el log
-        self.root.after(2000, self._activar_log)
-
-    def _activar_log(self):
-        if self._conectado():
-            self._enviar_comandos(["SET LOG 1"])
-
-    def _desconectar(self, avisar_arduino=True):
-        if self._conectado() and avisar_arduino:
+    def disconnect(self):
+        self._running = False
+        if self._thread:
+            self._thread.join(timeout=1.0)
+        if self.ser:
             try:
-                self._enviar_comandos(["SET SP 0", "SET LOG 0"])
-            except Exception:
+                self.ser.close()
+            except serial.SerialException:
                 pass
-        self.leyendo = False
-        self.motor_activo = False
-        if self.conexion_serial is not None:
-            try:
-                self.conexion_serial.close()
-            except Exception:
-                pass
-        self.conexion_serial = None
-        self.btn_conectar.config(text="Conectar")
-        self._estado("Desconectado")
+        self.ser = None
 
-    def _hilo_lectura(self):
-        ser = self.conexion_serial
-        while self.leyendo:
-            try:
-                raw = ser.readline()
-            except Exception:
-                if self.leyendo:
-                    self.cola.put(("error", "Se perdió la conexión con el Arduino"))
-                break
-            if not raw:
-                continue
-            linea = raw.decode("ascii", errors="ignore").strip()
-            if not linea:
-                continue
-            dato = parsear_telemetria(linea)
-            if dato:
-                self.cola.put(("dato", dato))
-            else:
-                self.cola.put(("msg", linea))   # "OK KP=...", "ERR: ...", banner, etc.
-
-    # ------------------------------------------------------------------
-    # Actualización de la UI (en el hilo de Tkinter)
-    # ------------------------------------------------------------------
-    def _procesar_cola(self):
-        hay_datos = False
-        ultimo = None
-        try:
-            while True:
-                tipo, contenido = self.cola.get_nowait()
-                if tipo == "dato":
-                    sp, rpm, pwm = contenido
-                    self.datos_rpm.append(rpm)
-                    self.datos_setpoint.append(sp)
-                    ultimo = contenido
-                    hay_datos = True
-                elif tipo == "msg":
-                    self._estado(contenido)
-                elif tipo == "error":
-                    self._desconectar(avisar_arduino=False)
-                    messagebox.showerror("Error", contenido)
-        except queue.Empty:
-            pass
-
-        if hay_datos:
-            sp, rpm, pwm = ultimo
-            self.lbl_present_speed.config(text=f"{rpm:.2f}")
-            self.lbl_pwm.config(text=str(pwm))
-            self.linea_rpm.set_ydata(list(self.datos_rpm))
-            self.linea_sp.set_ydata(list(self.datos_setpoint))
-            if CONFIG["autoescala"]:
-                tope = max(max(self.datos_rpm), max(self.datos_setpoint))
-                self.ax.set_ylim(CONFIG["rpm_min"], max(tope * 1.15, 50))
-            self.canvas.draw_idle()
-
-        self.root.after(CONFIG["refresco_ui_ms"], self._procesar_cola)
-
-    def _estado(self, texto):
-        self.lbl_estado.config(text=texto)
-
-    # ------------------------------------------------------------------
-    # Comandos al Arduino
-    # ------------------------------------------------------------------
-    def _enviar_comandos(self, comandos):
-        """Envía una lista de líneas 'SET ...' (una por línea)."""
-        if not self._conectado():
-            messagebox.showwarning("Sin conexión", "Conecta primero el puerto COM.")
+    def send(self, line):
+        if not self.connected:
             return False
-        for cmd in comandos:
-            self.conexion_serial.write((cmd + "\n").encode("ascii"))
-            self.conexion_serial.flush()
-            time.sleep(0.015)   # da tiempo al Arduino (buffer RX de 64 bytes)
+        with self._lock:
+            self.ser.write((line.strip() + "\n").encode("ascii"))
         return True
 
-    def _leer_entradas(self):
+    def _read_loop(self):
+        while self._running:
+            try:
+                raw = self.ser.readline()
+            except (serial.SerialException, OSError) as e:
+                self.rx_queue.put(("__ERROR__", str(e)))
+                break
+            if raw:
+                line = raw.decode("ascii", errors="ignore").strip()
+                if line:
+                    self.rx_queue.put(("LINE", line))
+
+
+class PIDGui(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Control PID - Motor DC")
+        self.geometry("1150x800")
+        self.minsize(950, 720)
+
+        self.worker = SerialWorker()
+
+        # Datos de la grafica
+        self.t = deque(maxlen=MAX_POINTS)
+        self.sp = deque(maxlen=MAX_POINTS)
+        self.rpm = deque(maxlen=MAX_POINTS)
+        self.pwm = deque(maxlen=MAX_POINTS)
+        self.err = deque(maxlen=MAX_POINTS)
+        self.t0_ms = None
+        self.paused = False
+        self.y_center = None     # Centro (suavizado) del eje Y de RPM
+
+        self._build_ui()
+        self._build_plot()
+        self.refresh_ports()
+
+        self.after(20, self._poll_serial)
+        self.after(PLOT_REFRESH_MS, self._update_plot)
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    # ------------------------------------------------------------------ UI
+    def _build_ui(self):
+        style = ttk.Style(self)
         try:
-            rpm = float(self.entry_rpm.get())
-            kp = float(self.entry_kp.get())
-            ki = float(self.entry_ki.get())
-            kd = float(self.entry_kd.get())
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure("Stop.TButton", foreground="white", background="#c62828",
+                        font=("Segoe UI", 14, "bold"), padding=10)
+        style.map("Stop.TButton", background=[("active", "#8e0000"),
+                                              ("disabled", "#bdbdbd")])
+        style.configure("Value.TLabel", font=("Consolas", 12, "bold"))
+
+        left = ttk.Frame(self, padding=10)
+        left.pack(side=tk.LEFT, fill=tk.Y)
+
+        # --- Conexion
+        conn = ttk.LabelFrame(left, text="Conexión", padding=8)
+        conn.pack(fill=tk.X, pady=(0, 8))
+
+        self.port_var = tk.StringVar()
+        self.port_combo = ttk.Combobox(conn, textvariable=self.port_var,
+                                       width=18, state="readonly")
+        self.port_combo.grid(row=0, column=0, padx=(0, 4), pady=2)
+        ttk.Button(conn, text="↻", width=3,
+                   command=self.refresh_ports).grid(row=0, column=1)
+        self.connect_btn = ttk.Button(conn, text="Conectar",
+                                      command=self.toggle_connection)
+        self.connect_btn.grid(row=1, column=0, columnspan=2,
+                              sticky="ew", pady=(6, 0))
+        self.status_var = tk.StringVar(value="Desconectado")
+        ttk.Label(conn, textvariable=self.status_var,
+                  foreground="#555").grid(row=2, column=0, columnspan=2,
+                                          sticky="w", pady=(4, 0))
+
+        # --- Parametros
+        params = ttk.LabelFrame(left, text="Parámetros", padding=8)
+        params.pack(fill=tk.X, pady=(0, 8))
+
+        self.entries = {}
+        fields = [("RPM", "RPM deseadas", "0"),
+                  ("KP", "Kp", "0.30"),
+                  ("KI", "Ki", "1.50"),
+                  ("KD", "Kd", "0.005")]
+        for i, (key, label, default) in enumerate(fields):
+            ttk.Label(params, text=label).grid(row=i, column=0,
+                                               sticky="w", pady=3)
+            e = ttk.Entry(params, width=10, justify="right")
+            e.insert(0, default)
+            e.grid(row=i, column=1, padx=4, pady=3)
+            e.bind("<Return>", lambda _ev, k=key: self.send_param(k))
+            ttk.Button(params, text="Enviar", width=7,
+                       command=lambda k=key: self.send_param(k)
+                       ).grid(row=i, column=2, pady=3)
+            self.entries[key] = e
+
+        # Slider de RPM
+        self.rpm_scale = ttk.Scale(params, from_=-RPM_MAX, to=RPM_MAX,
+                                   orient=tk.HORIZONTAL,
+                                   command=self._on_scale_move)
+        self.rpm_scale.set(0)
+        self.rpm_scale.grid(row=len(fields), column=0, columnspan=3,
+                            sticky="ew", pady=(8, 0))
+        self.rpm_scale.bind("<ButtonRelease-1>",
+                            lambda _e: self.send_param("RPM"))
+
+        btns = ttk.Frame(params)
+        btns.grid(row=len(fields) + 1, column=0, columnspan=3,
+                  sticky="ew", pady=(8, 0))
+        ttk.Button(btns, text="Enviar todo",
+                   command=self.send_all).pack(side=tk.LEFT, expand=True,
+                                               fill=tk.X, padx=(0, 2))
+        ttk.Button(btns, text="Leer del Arduino",
+                   command=lambda: self.worker.send("READ ALL")
+                   ).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(2, 0))
+
+        # --- STOP
+        self.stop_btn = ttk.Button(left, text="■  DETENER MOTOR",
+                                   style="Stop.TButton",
+                                   command=self.stop_motor)
+        self.stop_btn.pack(fill=tk.X, pady=(0, 8))
+        self.bind("<Escape>", lambda _e: self.stop_motor())
+
+        # --- Lecturas en vivo
+        live = ttk.LabelFrame(left, text="Lecturas", padding=8)
+        live.pack(fill=tk.X, pady=(0, 8))
+        self.live_vars = {}
+        for i, (key, label) in enumerate([("SP", "Setpoint"),
+                                          ("RPM", "RPM"),
+                                          ("PWM", "PWM"),
+                                          ("ERR", "Error")]):
+            ttk.Label(live, text=label + ":").grid(row=i, column=0,
+                                                  sticky="w")
+            v = tk.StringVar(value="--")
+            ttk.Label(live, textvariable=v, style="Value.TLabel",
+                      width=9, anchor="e").grid(row=i, column=1, sticky="e")
+            self.live_vars[key] = v
+
+        # --- Grafica: controles
+        gctl = ttk.Frame(left)
+        gctl.pack(fill=tk.X, pady=(0, 8))
+        self.pause_btn = ttk.Button(gctl, text="Pausar gráfica",
+                                    command=self.toggle_pause)
+        self.pause_btn.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 2))
+        ttk.Button(gctl, text="Limpiar",
+                   command=self.clear_plot).pack(side=tk.LEFT, expand=True,
+                                                 fill=tk.X, padx=2)
+        ttk.Button(gctl, text="CSV",
+                   command=self.save_csv).pack(side=tk.LEFT, expand=True,
+                                               fill=tk.X, padx=(2, 0))
+
+        # --- Consola
+        cons = ttk.LabelFrame(left, text="Consola", padding=6)
+        cons.pack(fill=tk.BOTH, expand=True)
+        self.log = tk.Text(cons, width=34, height=6, font=("Consolas", 9),
+                           state=tk.DISABLED, wrap=tk.NONE)
+        self.log.pack(fill=tk.BOTH, expand=True)
+        self.cmd_entry = ttk.Entry(cons)
+        self.cmd_entry.pack(fill=tk.X, pady=(4, 0))
+        self.cmd_entry.bind("<Return>", self._send_raw)
+
+        self._set_controls_state(False)
+
+        # Contenedor de la grafica
+        self.plot_frame = ttk.Frame(self, padding=(0, 10, 10, 10))
+        self.plot_frame.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
+
+    def _build_plot(self):
+        self.fig = Figure(figsize=(7, 6), dpi=100, tight_layout=True)
+        # Arriba: RPM (ancho completo). Abajo: PWM (izq) y Error (der)
+        gs = self.fig.add_gridspec(2, 2)
+        self.ax_rpm = self.fig.add_subplot(gs[0, :])
+        self.ax_pwm = self.fig.add_subplot(gs[1, 0], sharex=self.ax_rpm)
+        self.ax_err = self.fig.add_subplot(gs[1, 1], sharex=self.ax_rpm)
+
+        (self.l_sp,) = self.ax_rpm.plot([], [], "--", color="#e65100",
+                                        lw=1.5, label="Setpoint")
+        (self.l_rpm,) = self.ax_rpm.plot([], [], color="#1565c0",
+                                         lw=1.5, label="RPM medidas")
+        self.ax_rpm.set_ylabel("RPM")
+        self.ax_rpm.set_title("Respuesta del sistema")
+        self.ax_rpm.grid(True, alpha=0.3)
+        self.ax_rpm.legend(loc="upper left")
+
+        (self.l_pwm,) = self.ax_pwm.plot([], [], color="#2e7d32",
+                                         lw=1.2, label="PWM")
+        self.ax_pwm.set_ylabel("PWM")
+        self.ax_pwm.set_xlabel("Tiempo (s)")
+        self.ax_pwm.set_ylim(-270, 270)
+        self.ax_pwm.axhline(255, color="gray", lw=0.8, ls=":")
+        self.ax_pwm.axhline(-255, color="gray", lw=0.8, ls=":")
+        self.ax_pwm.grid(True, alpha=0.3)
+        self.ax_pwm.legend(loc="upper left")
+
+        (self.l_err,) = self.ax_err.plot([], [], color="#c62828",
+                                         lw=1.2, label="Error")
+        self.ax_err.set_ylabel("Error (RPM)")
+        self.ax_err.set_xlabel("Tiempo (s)")
+        self.ax_err.axhline(0, color="gray", lw=0.8, ls=":")
+        self.ax_err.set_ylim(-ERR_RANGE, ERR_RANGE)
+        self.ax_err.grid(True, alpha=0.3)
+        self.ax_err.legend(loc="upper left")
+
+        self.canvas = FigureCanvasTkAgg(self.fig, master=self.plot_frame)
+        self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+
+    # ------------------------------------------------------------ Conexion
+    def refresh_ports(self):
+        ports = [p.device for p in serial.tools.list_ports.comports()]
+        self.port_combo["values"] = ports
+        if ports and self.port_var.get() not in ports:
+            self.port_var.set(ports[0])
+
+    def toggle_connection(self):
+        if self.worker.connected:
+            self.stop_motor()
+            time.sleep(0.05)
+            self.worker.disconnect()
+            self.status_var.set("Desconectado")
+            self.connect_btn.config(text="Conectar")
+            self._set_controls_state(False)
+            self._log("-- Desconectado")
+            return
+
+        port = self.port_var.get()
+        if not port:
+            messagebox.showwarning("Puerto", "Selecciona un puerto serial.")
+            return
+        self.status_var.set(f"Conectando a {port}...")
+        self.update_idletasks()
+        try:
+            self.worker.connect(port)
+        except (serial.SerialException, OSError) as e:
+            self.status_var.set("Error de conexión")
+            messagebox.showerror("Error", f"No se pudo abrir {port}:\n{e}")
+            return
+
+        self.status_var.set(f"Conectado a {port} @ {BAUDRATE}")
+        self.connect_btn.config(text="Desconectar")
+        self._set_controls_state(True)
+        self._log(f"-- Conectado a {port}")
+        self.clear_plot()
+        self.worker.send("SET STREAM 1")
+        self.worker.send("READ ALL")
+
+    def _set_controls_state(self, enabled):
+        state = tk.NORMAL if enabled else tk.DISABLED
+        for e in self.entries.values():
+            e.config(state=state)
+        self.stop_btn.config(state=state)
+        self.cmd_entry.config(state=state)
+        self.rpm_scale.state(["!disabled"] if enabled else ["disabled"])
+
+    # ------------------------------------------------------------ Comandos
+    def send_param(self, key):
+        if not self.worker.connected:
+            return
+        text = self.entries[key].get().strip().replace(",", ".")
+        try:
+            value = float(text)
         except ValueError:
-            messagebox.showerror("Dato inválido",
-                                 "Escribe solo números en Set Speed, kP, kI y kD.")
-            return None
-        if rpm < 0:
-            messagebox.showerror("Dato inválido", "Set Speed debe ser >= 0.")
-            return None
-        return rpm, kp, ki, kd
-
-    def _comandos_ganancias(self, kp, ki, kd):
-        return [f"SET KP {kp:.6g}", f"SET KI {ki:.6g}", f"SET KD {kd:.6g}"]
-
-    def _arrancar_motor(self):
-        valores = self._leer_entradas()
-        if valores is None:
+            messagebox.showerror("Valor inválido",
+                                 f"'{text}' no es un número válido para {key}.")
             return
-        rpm, kp, ki, kd = valores
-        if self._enviar_comandos(self._comandos_ganancias(kp, ki, kd) + [f"SET SP {rpm:.6g}"]):
-            self.motor_activo = rpm > 0
-
-    def _detener_motor(self):
-        if self._enviar_comandos(["SET SP 0"]):
-            self.motor_activo = False
-
-    def _enviar_parametros_pid(self):
-        """Actualiza ganancias; el setpoint solo se aplica si el motor está en marcha."""
-        valores = self._leer_entradas()
-        if valores is None:
+        if key == "RPM":
+            if abs(value) > RPM_MAX:
+                value = max(-RPM_MAX, min(RPM_MAX, value))
+                self._set_entry("RPM", f"{value:g}")
+            self.rpm_scale.set(value)
+        elif value < 0:
+            messagebox.showerror("Valor inválido", f"{key} debe ser >= 0.")
             return
-        rpm, kp, ki, kd = valores
-        comandos = self._comandos_ganancias(kp, ki, kd)
-        if self.motor_activo:
-            comandos.append(f"SET SP {rpm:.6g}")
-        self._enviar_comandos(comandos)
+        cmd = f"SET {key} {value:g}"
+        self.worker.send(cmd)
+        self._log("> " + cmd)
 
-    def _al_cerrar(self):
-        self._desconectar()
-        self.root.destroy()
+    def send_all(self):
+        for key in ("KP", "KI", "KD", "RPM"):
+            self.send_param(key)
+
+    def stop_motor(self):
+        if self.worker.connected:
+            self.worker.send("STOP")
+            self._log("> STOP")
+        self._set_entry("RPM", "0")
+        self.rpm_scale.set(0)
+
+    def _send_raw(self, _event=None):
+        cmd = self.cmd_entry.get().strip()
+        if cmd and self.worker.send(cmd):
+            self._log("> " + cmd)
+        self.cmd_entry.delete(0, tk.END)
+
+    def _on_scale_move(self, value):
+        self._set_entry("RPM", f"{float(value):.0f}")
+
+    def _set_entry(self, key, text):
+        e = self.entries[key]
+        prev = str(e.cget("state"))
+        e.config(state=tk.NORMAL)
+        e.delete(0, tk.END)
+        e.insert(0, text)
+        e.config(state=prev)
+
+    # ------------------------------------------------------ Recepcion serial
+    def _poll_serial(self):
+        try:
+            for _ in range(500):  # procesar en lotes para no bloquear la UI
+                kind, payload = self.worker.rx_queue.get_nowait()
+                if kind == "__ERROR__":
+                    self._log("!! " + payload)
+                    self.worker.disconnect()
+                    self.status_var.set("Conexión perdida")
+                    self.connect_btn.config(text="Conectar")
+                    self._set_controls_state(False)
+                    break
+                self._handle_line(payload)
+        except queue.Empty:
+            pass
+        self.after(20, self._poll_serial)
+
+    def _handle_line(self, line):
+        if line.startswith("DATA,"):
+            parts = line.split(",")
+            if len(parts) != 6:
+                return
+            try:
+                ms, sp, rpm, pwm, err = (float(x) for x in parts[1:])
+            except ValueError:
+                return
+            last_ms = self.t0_ms + self.t[-1] * 1000 if self.t else None
+            if self.t0_ms is None or (last_ms is not None and ms < last_ms):
+                # Primer dato, o el Arduino se reinicio (millis volvio a 0)
+                self.t0_ms = ms
+                self._clear_buffers()
+            self.t.append((ms - self.t0_ms) / 1000.0)
+            self.sp.append(sp)
+            self.rpm.append(rpm)
+            self.pwm.append(pwm)
+            self.err.append(err)
+            self.live_vars["SP"].set(f"{sp:.1f}")
+            self.live_vars["RPM"].set(f"{rpm:.1f}")
+            self.live_vars["PWM"].set(f"{pwm:.0f}")
+            self.live_vars["ERR"].set(f"{err:.1f}")
+            return
+
+        self._log(line)
+
+        if line.startswith("ALL "):
+            # ALL SP=0.00 RPM=0.00 KP=0.3000 KI=1.5000 KD=0.0050 ...
+            vals = dict(tok.split("=", 1) for tok in line[4:].split()
+                        if "=" in tok)
+            mapping = {"SP": "RPM", "KP": "KP", "KI": "KI", "KD": "KD"}
+            for src, dst in mapping.items():
+                if src in vals:
+                    self._set_entry(dst, self._fmt(vals[src]))
+            if "SP" in vals:
+                try:
+                    self.rpm_scale.set(float(vals["SP"]))
+                except ValueError:
+                    pass
+        elif line.startswith("ERR"):
+            self.status_var.set(line)
+
+    @staticmethod
+    def _fmt(s):
+        try:
+            return f"{float(s):g}"
+        except ValueError:
+            return s
+
+    def _log(self, text):
+        self.log.config(state=tk.NORMAL)
+        self.log.insert(tk.END, text + "\n")
+        # Mantener la consola corta
+        if int(self.log.index("end-1c").split(".")[0]) > 300:
+            self.log.delete("1.0", "100.0")
+        self.log.see(tk.END)
+        self.log.config(state=tk.DISABLED)
+
+    # -------------------------------------------------------------- Grafica
+    def _update_plot(self):
+        if not self.paused and self.t:
+            t = list(self.t)
+            t_end = t[-1]
+            t_start = max(0.0, t_end - WINDOW_S)
+
+            self.l_sp.set_data(t, list(self.sp))
+            self.l_rpm.set_data(t, list(self.rpm))
+            self.l_pwm.set_data(t, list(self.pwm))
+            err = list(self.err)
+            self.l_err.set_data(t, err)
+
+            self.ax_rpm.set_xlim(t_start, max(t_start + WINDOW_S, t_end))
+
+            # Eje Y de +-Y_RANGE centrado en la RESPUESTA medida.
+            # Centro = promedio de las RPM del ultimo tramo (quita ruido),
+            # filtrado para que la grafica se deslice siguiendo al motor.
+            t_min = t_end - Y_CENTER_WINDOW_S
+            recent = [r for ti, r in zip(reversed(t), reversed(self.rpm))
+                      if ti >= t_min] or [self.rpm[-1]]
+            target = sum(recent) / len(recent)
+            if self.y_center is None:
+                self.y_center = target
+            else:
+                self.y_center += Y_FOLLOW_ALPHA * (target - self.y_center)
+            self.ax_rpm.set_ylim(self.y_center - Y_RANGE,
+                                 self.y_center + Y_RANGE)
+
+            self.canvas.draw_idle()
+        self.after(PLOT_REFRESH_MS, self._update_plot)
+
+    def _clear_buffers(self):
+        for d in (self.t, self.sp, self.rpm, self.pwm, self.err):
+            d.clear()
+        self.y_center = None
+
+    def clear_plot(self):
+        self._clear_buffers()
+        self.t0_ms = None
+        for line in (self.l_sp, self.l_rpm, self.l_pwm, self.l_err):
+            line.set_data([], [])
+        self.canvas.draw_idle()
+
+    def toggle_pause(self):
+        self.paused = not self.paused
+        self.pause_btn.config(text="Reanudar gráfica" if self.paused
+                              else "Pausar gráfica")
+
+    def save_csv(self):
+        if not self.t:
+            messagebox.showinfo("CSV", "No hay datos para guardar.")
+            return
+        path = filedialog.asksaveasfilename(
+            defaultextension=".csv", filetypes=[("CSV", "*.csv")],
+            initialfile=time.strftime("pid_%Y%m%d_%H%M%S.csv"))
+        if not path:
+            return
+        with open(path, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["t_s", "setpoint_rpm", "rpm", "pwm", "error"])
+            w.writerows(zip(self.t, self.sp, self.rpm, self.pwm, self.err))
+        self._log(f"-- Guardado {path}")
+
+    # --------------------------------------------------------------- Cierre
+    def on_close(self):
+        if self.worker.connected:
+            self.stop_motor()       # Por seguridad, detener el motor al salir
+            time.sleep(0.1)
+            self.worker.disconnect()
+        self.destroy()
 
 
 if __name__ == "__main__":
-    root = tk.Tk()
-    app = InterfazPID(root)
-    root.mainloop()
+    PIDGui().mainloop()

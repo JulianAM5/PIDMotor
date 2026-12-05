@@ -1,228 +1,359 @@
 /*
-  Control PID de velocidad (RPM) para motor DC 12V
-  Arduino Uno + driver L298N (CANAL B) + encoder
+ * ============================================================================
+ *  Control PID de velocidad (RPM) para motor DC 12V / 800 RPM
+ * ============================================================================
+ *
+ *  CONEXIONES
+ *  ----------
+ *   L298N ENB  -> D9  (PWM)        (quitar el jumper de ENB)
+ *   L298N IN3  -> D8
+ *   L298N IN4  -> D7
+ *   Encoder A  -> D2  (INT0)
+ *   Encoder B  -> D3  (INT1)
+ *   Encoder VCC-> 5V, GND -> GND  (GND comun con la fuente de 12V del L298N)
+ *
+ *  PROTOCOLO SERIAL (115200 baud, terminador '\n', no distingue mayusculas)
+ *  ----------------
+ *   SET RPM <v>     Setpoint en RPM (negativo = giro inverso)
+ *   SET KP  <v>     Ganancia proporcional
+ *   SET KI  <v>     Ganancia integral   (por segundo)
+ *   SET KD  <v>     Ganancia derivativa (en segundos)
+ *   SET TS  <ms>    Periodo de muestreo del PID (10..1000 ms)
+ *   SET CPR <v>     Cuentas del encoder por vuelta del EJE DE SALIDA
+ *   SET ALPHA <v>   Filtro pasa-bajas de la medicion de RPM (0 < a <= 1)
+ *   SET STREAM <0|1> Activa/desactiva el envio continuo de datos
+ *
+ *   READ RPM        RPM medidas
+ *   READ SP         Setpoint
+ *   READ KP | KI | KD | TS | CPR | ALPHA | PWM | ERR | INT
+ *   READ ALL        Todos los parametros en una linea
+ *
+ *   STOP            Setpoint = 0, motor apagado y se reinicia el integrador
+ *   RESET           Reinicia integrador y estado del PID
+ *   HELP            Lista de comandos
+ *
+ *  RESPUESTAS (pensadas para parsear facil desde pyserial)
+ *   SET  -> "OK <PARAM> <valor>"
+ *   READ -> "<PARAM> <valor>"
+ *   Error-> "ERR <mensaje>"
+ *   Stream (cada TS ms) -> "DATA,<t_ms>,<setpoint>,<rpm>,<pwm>,<error>"
+ */
 
-  Conexiones:
-    L298N ENB  -> Pin 9  (PWM)   (quitar el jumper de ENB)
-    L298N IN3  -> Pin 7
-    L298N IN4  -> Pin 8
-    Motor      -> OUT3 / OUT4 del L298N
-    Encoder A  -> Pin 2  (interrupcion externa INT0)
-    Encoder VCC-> 5V, Encoder GND -> GND
-    GND del Arduino, del L298N y de la fuente de 12V deben estar unidos.
+#include <Arduino.h>
 
-  Comandos por Monitor Serie (115200 baudios, fin de linea "Nueva linea"):
-    SET <parametro> <valor>
-    READ <parametro>
-
-  Parametros:
-    KP, KI, KD   ganancias del PID                  (SET/READ)
-    SP           set point en RPM (alias: SET RPM)  (SET/READ)
-    RPM          velocidad medida (READ). SET RPM cambia el set point
-    ERROR, P, I, D, PID, PWM                        (READ)
-    TS           periodo de muestreo en ms (10-1000)(SET/READ)
-    PPR          pulsos por vuelta del eje de salida (SET/READ)
-    ALPHA        filtro de la medicion 0-1 (1 = sin filtro) (SET/READ)
-    LOG          1 = imprime SP,RPM,PWM cada muestreo (Serial Plotter), 0 = apagado
-    ALL          (READ) muestra todo
-*/
-
-// ---------------- Pines ----------------
-const uint8_t PIN_ENC_A = 2;
+// ----------------------------- Pines ----------------------------------------
 const uint8_t PIN_ENB   = 9;
-const uint8_t PIN_IN3   = 7;
-const uint8_t PIN_IN4   = 8;
+const uint8_t PIN_IN3   = 8;
+const uint8_t PIN_IN4   = 7;
+const uint8_t PIN_ENC_A = 2;
+const uint8_t PIN_ENC_B = 3;
 
-// ---------------- Parametros ----------------
-float Kp = 0.5;
-float Ki = 0.05;
-float Kd = 0.0;
-float set_point = 0.0;      // RPM deseadas
-float ppr = 106.0;           // pulsos por vuelta (ajustar a tu encoder * relacion de engranes)
-unsigned long Ts = 5;     // periodo de muestreo en ms
-float alpha = 0.7;          // filtro paso-bajo de la medicion
-bool logOn = false;
+// ----------------------------- Limites --------------------------------------
+const float OUT_MAX     = 255.0f;   // PWM maximo
+const float OUT_MIN     = -255.0f;  // PWM minimo (giro inverso)
+const float RPM_LIMIT   = 800.0f;   // Velocidad nominal del motor
 
-float read_value = 0.0; 
-float error = 0.0;
-float a_error = 0.0;
-float dt_error = 0.0;
-float last_error = 0.0;
-float P = 0.0, I = 0.0, D = 0.0, PID = 0.0;
-int pwm_out = 0;
+// ------------------------- Parametros ajustables ----------------------------
+// Encoder: 106 pulsos por vuelta del eje de salida, por canal.
+// Con decodificacion x4 (flancos de A y B) -> 106 * 4 = 424 cuentas/vuelta.
+float countsPerRev = 424.0f;   // 106 pulsos/vuelta * 4 (cuadratura x4)
 
-// ---------------- Encoder ----------------
-volatile unsigned long pulsos = 0;
-void isrEncoder() { pulsos++; }
+float Kp = 0.30f;
+float Ki = 0.8f;
+float Kd = 0.04f;
 
-// ---------------- Serial ----------------
-char buf[40];
-uint8_t idx = 0;
+unsigned long Ts_ms = 50;     // Periodo de muestreo
+float rpmAlpha      = 0.35f;  // Filtro EMA de la medicion (1 = sin filtro)
 
-unsigned long t_prev = 0;
+// ----------------------------- Estado ---------------------------------------
+volatile long encoderCount = 0;
+volatile uint8_t encPrevState = 0;
 
+float setpoint     = 0.0f;
+float rpmMeasured  = 0.0f;
+float pidError     = 0.0f;
+float integralTerm = 0.0f;
+float prevRpm      = 0.0f;
+float pwmOutput    = 0.0f;
+
+bool  streamOn     = true;
+
+long lastCount = 0;
+unsigned long lastSample_us = 0;
+
+// --------------------------- Buffer serial ----------------------------------
+const uint8_t CMD_BUF_SIZE = 48;
+char cmdBuf[CMD_BUF_SIZE];
+uint8_t cmdLen = 0;
+
+// ============================================================================
+//  Encoder en cuadratura x4 (ambos flancos de A y B)
+// ============================================================================
+// Tabla de transicion: indice = (estadoAnterior << 2) | estadoActual
+const int8_t QUAD_TABLE[16] = {
+   0, -1,  1,  0,
+   1,  0,  0, -1,
+  -1,  0,  0,  1,
+   0,  1, -1,  0
+};
+
+void encoderISR() {
+  // Lectura directa del puerto D (pines 2 y 3) para mayor velocidad
+  uint8_t state = (PIND >> 2) & 0x03;   // bit0 = A (D2), bit1 = B (D3)
+  encoderCount += QUAD_TABLE[(encPrevState << 2) | state];
+  encPrevState = state;
+}
+
+void setMotor(float u) {
+  int pwm = (int)constrain(fabs(u), 0.0f, OUT_MAX);
+
+  if (u > 0.5f) {
+    digitalWrite(PIN_IN3, HIGH);
+    digitalWrite(PIN_IN4, LOW);
+  } else if (u < -0.5f) {
+    digitalWrite(PIN_IN3, LOW);
+    digitalWrite(PIN_IN4, HIGH);
+  } else {
+    // Motor libre
+    digitalWrite(PIN_IN3, LOW);
+    digitalWrite(PIN_IN4, LOW);
+    pwm = 0;
+  }
+  analogWrite(PIN_ENB, pwm);
+}
+
+void resetPID() {
+  integralTerm = 0.0f;
+  prevRpm      = rpmMeasured;
+  pidError     = 0.0f;
+}
+
+void computePID(float dt) {
+  pidError = setpoint - rpmMeasured;
+
+  // Termino proporcional
+  float P = Kp * pidError;
+
+  // Termino derivativo (sobre la medicion)
+  float D = -Kd * (rpmMeasured - prevRpm) / dt;
+  prevRpm = rpmMeasured;
+
+  // Candidato del integral
+  float Icandidate = integralTerm + Ki * pidError * dt;
+  Icandidate = constrain(Icandidate, OUT_MIN, OUT_MAX);
+
+  float uUnsat = P + Icandidate + D;
+
+  // Anti-windup por clamping
+  bool saturatedHigh = (uUnsat > OUT_MAX) && (pidError > 0);
+  bool saturatedLow  = (uUnsat < OUT_MIN) && (pidError < 0);
+  if (!saturatedHigh && !saturatedLow) {
+    integralTerm = Icandidate;          // Integrar solo si no hay windup
+  }
+
+  float u = P + integralTerm + D;
+  pwmOutput = constrain(u, OUT_MIN, OUT_MAX);
+
+  // Con setpoint 0 apagamos el motor y vaciamos el integrador
+  if (setpoint == 0.0f) {
+    pwmOutput = 0.0f;
+    integralTerm = 0.0f;
+  }
+
+  setMotor(pwmOutput);
+}
+
+//  Medicion de velocidad
+void measureRPM(float dt) {
+  noInterrupts();
+  long count = encoderCount;
+  interrupts();
+
+  long delta = count - lastCount;
+  lastCount = count;
+
+  float rpmRaw = ((float)delta / countsPerRev) * (60.0f / dt);
+  rpmMeasured = rpmAlpha * rpmRaw + (1.0f - rpmAlpha) * rpmMeasured;
+}
+
+//  Comandos seriales
+void printHelp() {
+  Serial.println(F("CMDS: SET RPM|KP|KI|KD|TS|CPR|ALPHA|STREAM <v>"));
+  Serial.println(F("      READ RPM|SP|KP|KI|KD|TS|CPR|ALPHA|PWM|ERR|INT|ALL"));
+  Serial.println(F("      STOP | RESET | HELP"));
+}
+
+void printAll() {
+  Serial.print(F("ALL SP="));    Serial.print(setpoint, 2);
+  Serial.print(F(" RPM="));      Serial.print(rpmMeasured, 2);
+  Serial.print(F(" KP="));       Serial.print(Kp, 4);
+  Serial.print(F(" KI="));       Serial.print(Ki, 4);
+  Serial.print(F(" KD="));       Serial.print(Kd, 4);
+  Serial.print(F(" TS="));       Serial.print(Ts_ms);
+  Serial.print(F(" CPR="));      Serial.print(countsPerRev, 1);
+  Serial.print(F(" ALPHA="));    Serial.print(rpmAlpha, 3);
+  Serial.print(F(" PWM="));      Serial.print(pwmOutput, 1);
+  Serial.print(F(" STREAM="));   Serial.println(streamOn ? 1 : 0);
+}
+
+void reply(const char* name, float value, uint8_t decimals, bool isSet) {
+  if (isSet) Serial.print(F("OK "));
+  Serial.print(name);
+  Serial.print(' ');
+  Serial.println(value, decimals);
+}
+
+void handleSet(const char* param, const char* valStr) {
+  if (valStr == NULL) { Serial.println(F("ERR falta valor")); return; }
+  float v = atof(valStr);
+
+  if (!strcasecmp(param, "RPM") || !strcasecmp(param, "SP")) {
+    setpoint = constrain(v, -RPM_LIMIT, RPM_LIMIT);
+    reply("RPM", setpoint, 2, true);
+  }
+  else if (!strcasecmp(param, "KP")) {
+    if (v < 0) { Serial.println(F("ERR KP debe ser >= 0")); return; }
+    Kp = v; reply("KP", Kp, 4, true);
+  }
+  else if (!strcasecmp(param, "KI")) {
+    if (v < 0) { Serial.println(F("ERR KI debe ser >= 0")); return; }
+    Ki = v;
+    if (Ki == 0.0f) integralTerm = 0.0f;
+    reply("KI", Ki, 4, true);
+  }
+  else if (!strcasecmp(param, "KD")) {
+    if (v < 0) { Serial.println(F("ERR KD debe ser >= 0")); return; }
+    Kd = v; reply("KD", Kd, 4, true);
+  }
+  else if (!strcasecmp(param, "TS")) {
+    if (v < 10 || v > 1000) { Serial.println(F("ERR TS fuera de rango (10-1000)")); return; }
+    Ts_ms = (unsigned long)v; reply("TS", Ts_ms, 0, true);
+  }
+  else if (!strcasecmp(param, "CPR")) {
+    if (v <= 0) { Serial.println(F("ERR CPR debe ser > 0")); return; }
+    countsPerRev = v; reply("CPR", countsPerRev, 1, true);
+  }
+  else if (!strcasecmp(param, "ALPHA")) {
+    if (v <= 0 || v > 1) { Serial.println(F("ERR ALPHA en (0,1]")); return; }
+    rpmAlpha = v; reply("ALPHA", rpmAlpha, 3, true);
+  }
+  else if (!strcasecmp(param, "STREAM")) {
+    streamOn = (v != 0); reply("STREAM", streamOn ? 1 : 0, 0, true);
+  }
+  else {
+    Serial.println(F("ERR parametro desconocido"));
+  }
+}
+
+void handleRead(const char* param) {
+  if      (!strcasecmp(param, "RPM"))   reply("RPM",   rpmMeasured, 2, false);
+  else if (!strcasecmp(param, "SP"))    reply("SP",    setpoint, 2, false);
+  else if (!strcasecmp(param, "KP"))    reply("KP",    Kp, 4, false);
+  else if (!strcasecmp(param, "KI"))    reply("KI",    Ki, 4, false);
+  else if (!strcasecmp(param, "KD"))    reply("KD",    Kd, 4, false);
+  else if (!strcasecmp(param, "TS"))    reply("TS",    Ts_ms, 0, false);
+  else if (!strcasecmp(param, "CPR"))   reply("CPR",   countsPerRev, 1, false);
+  else if (!strcasecmp(param, "ALPHA")) reply("ALPHA", rpmAlpha, 3, false);
+  else if (!strcasecmp(param, "PWM"))   reply("PWM",   pwmOutput, 1, false);
+  else if (!strcasecmp(param, "ERR"))   reply("ERR",   pidError, 2, false);
+  else if (!strcasecmp(param, "INT"))   reply("INT",   integralTerm, 2, false);
+  else if (!strcasecmp(param, "ALL"))   printAll();
+  else Serial.println(F("ERR parametro desconocido"));
+}
+
+void processCommand(char* line) {
+  char* cmd   = strtok(line, " \t");
+  if (cmd == NULL) return;
+  char* param = strtok(NULL, " \t");
+  char* value = strtok(NULL, " \t");
+
+  if (!strcasecmp(cmd, "SET")) {
+    if (param == NULL) { Serial.println(F("ERR falta parametro")); return; }
+    handleSet(param, value);
+  }
+  else if (!strcasecmp(cmd, "READ")) {
+    if (param == NULL) { Serial.println(F("ERR falta parametro")); return; }
+    handleRead(param);
+  }
+  else if (!strcasecmp(cmd, "STOP")) {
+    setpoint = 0.0f;
+    pwmOutput = 0.0f;
+    setMotor(0);
+    resetPID();
+    Serial.println(F("OK STOP"));
+  }
+  else if (!strcasecmp(cmd, "RESET")) {
+    resetPID();
+    Serial.println(F("OK RESET"));
+  }
+  else if (!strcasecmp(cmd, "HELP")) {
+    printHelp();
+  }
+  else {
+    Serial.println(F("ERR comando desconocido"));
+  }
+}
+
+// Lectura no bloqueante: acumula caracteres hasta '\n'
+void readSerial() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\r') continue;
+    if (c == '\n') {
+      cmdBuf[cmdLen] = '\0';
+      if (cmdLen > 0) processCommand(cmdBuf);
+      cmdLen = 0;
+    } else if (cmdLen < CMD_BUF_SIZE - 1) {
+      cmdBuf[cmdLen++] = c;
+    } else {
+      cmdLen = 0;   // Desbordamiento: descartar linea
+      Serial.println(F("ERR comando demasiado largo"));
+    }
+  }
+}
+
+void sendStream() {
+  // La marca de tiempo para la GUI
+  Serial.print(F("DATA,"));
+  Serial.print(millis());       Serial.print(',');
+  Serial.print(setpoint, 2);    Serial.print(',');
+  Serial.print(rpmMeasured, 2); Serial.print(',');
+  Serial.print(pwmOutput, 1);   Serial.print(',');
+  Serial.println(pidError, 2);
+}
+
+// Inicializacion
 void setup() {
   Serial.begin(115200);
 
   pinMode(PIN_ENB, OUTPUT);
   pinMode(PIN_IN3, OUTPUT);
   pinMode(PIN_IN4, OUTPUT);
+  setMotor(0);
+
   pinMode(PIN_ENC_A, INPUT_PULLUP);
+  pinMode(PIN_ENC_B, INPUT_PULLUP);
+  encPrevState = (PIND >> 2) & 0x03;
+  attachInterrupt(digitalPinToInterrupt(PIN_ENC_A), encoderISR, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(PIN_ENC_B), encoderISR, CHANGE);
 
-  // Sentido de giro fijo (canal B)
-  digitalWrite(PIN_IN3, HIGH);
-  digitalWrite(PIN_IN4, LOW);
-  analogWrite(PIN_ENB, 0);
-
-  attachInterrupt(digitalPinToInterrupt(PIN_ENC_A), isrEncoder, RISING);
-
-  Serial.println(F("PID RPM listo (L298N canal B). Ej: SET SP 1500 | READ RPM | READ ALL"));
-  t_prev = millis();
+  lastSample_us = micros();
+  Serial.println(F("READY"));
 }
 
 void loop() {
-  leerSerial();
+  readSerial();
 
-  if (millis() - t_prev >= Ts) {
-    t_prev = millis();
-    muestreo();
+  // micros() se desborda cada ~71 min; la resta sin signo lo maneja bien.
+  unsigned long now_us = micros();
+  unsigned long elapsed_us = now_us - lastSample_us;
+  if (elapsed_us >= Ts_ms * 1000UL) {
+    float dt = elapsed_us * 1.0e-6f;   // dt real en segundos
+    lastSample_us = now_us;
+
+    measureRPM(dt);
+    computePID(dt);
+
+    if (streamOn) sendStream();
   }
-}
-
-void muestreo() {
-  // Medir RPM
-  noInterrupts();
-  unsigned long n = pulsos;
-  pulsos = 0;
-  interrupts();
-
-  float rpm_raw = (n * 60000.0) / (ppr * Ts);
-  read_value = alpha * rpm_raw + (1.0 - alpha) * read_value;
-
-  // --- Motor detenido si SP = 0 ---
-  if (set_point <= 0) {
-    a_error = 0; last_error = 0;
-    P = I = D = PID = 0;
-    pwm_out = 0;
-    analogWrite(PIN_ENB, 0);
-    imprimirLog();
-    return;
-  }
-
-  // --- PID (formulas del profe) ---
-  error = set_point - read_value;
-  P = error * Kp;
-
-  a_error = a_error + error;
-  // Anti-windup: limita el acumulado para que I no pase de 0..255
-  if (Ki > 0) {
-    float lim = 255.0 / Ki;
-    a_error = constrain(a_error, -lim, lim);
-  }
-  I = a_error * Ki;
-
-  dt_error = (error - last_error);
-  D = dt_error * Kd;
-  last_error = error;
-
-  PID = P + I + D;
-
-  // --- Salida al L298N (ENB) ---
-  pwm_out = (int)constrain(PID, 0.0, 255.0);
-  analogWrite(PIN_ENB, pwm_out);
-
-  imprimirLog();
-}
-
-void imprimirLog() {
-  if (!logOn) return;
-  Serial.print(F("SP:"));   Serial.print(set_point);
-  Serial.print(F(",RPM:")); Serial.print(read_value);
-  Serial.print(F(",PWM:")); Serial.println(pwm_out);
-}
-
-void leerSerial() {
-  while (Serial.available()) {
-    char c = Serial.read();
-    if (c == '\n' || c == '\r') {
-      if (idx > 0) {
-        buf[idx] = '\0';
-        procesarComando(buf);
-        idx = 0;
-      }
-    } else if (idx < sizeof(buf) - 1) {
-      buf[idx++] = toupper(c);
-    }
-  }
-}
-
-void responder(const __FlashStringHelper* nombre, float valor, uint8_t dec = 4) {
-  Serial.print(nombre); Serial.print('='); Serial.println(valor, dec);
-}
-
-void procesarComando(char* linea) {
-  char* cmd   = strtok(linea, " ");
-  char* param = strtok(NULL, " ");
-  char* val   = strtok(NULL, " ");
-
-  if (!cmd || !param) { Serial.println(F("ERR: formato -> SET <param> <valor> | READ <param>")); return; }
-
-  // SET comando
-  if (strcmp(cmd, "SET") == 0) {
-    if (!val) { Serial.println(F("ERR: falta valor")); return; }
-    float v = atof(val);
-
-    if      (strcmp(param, "KP") == 0) Kp = v;
-    else if (strcmp(param, "KI") == 0) {
-      // Cambio "sin salto": conserva el termino I actual
-      if (v > 0 && Ki > 0) a_error = a_error * Ki / v;
-      else if (v <= 0) a_error = 0;
-      Ki = v;
-    }
-    else if (strcmp(param, "KD") == 0) Kd = v;
-    else if (strcmp(param, "SP") == 0 || strcmp(param, "RPM") == 0) set_point = max(v, 0.0f);
-    else if (strcmp(param, "TS") == 0) {
-      if (v < 10 || v > 1000) { Serial.println(F("ERR: TS 10-1000 ms")); return; }
-      Ts = (unsigned long)v;
-    }
-    else if (strcmp(param, "PPR") == 0) {
-      if (v <= 0) { Serial.println(F("ERR: PPR > 0")); return; }
-      ppr = v;
-    }
-    else if (strcmp(param, "ALPHA") == 0) {
-      if (v <= 0 || v > 1) { Serial.println(F("ERR: ALPHA 0-1")); return; }
-      alpha = v;
-    }
-    else if (strcmp(param, "LOG") == 0) logOn = (v != 0);
-    else { Serial.println(F("ERR: parametro desconocido")); return; }
-
-    Serial.print(F("OK ")); Serial.print(param); Serial.print('='); Serial.println(v, 4);
-  }
-
-  // READ Comando
-  else if (strcmp(cmd, "READ") == 0) {
-    if      (strcmp(param, "KP") == 0)    responder(F("KP"), Kp);
-    else if (strcmp(param, "KI") == 0)    responder(F("KI"), Ki);
-    else if (strcmp(param, "KD") == 0)    responder(F("KD"), Kd);
-    else if (strcmp(param, "SP") == 0)    responder(F("SP"), set_point, 1);
-    else if (strcmp(param, "RPM") == 0)   responder(F("RPM"), read_value, 1);
-    else if (strcmp(param, "ERROR") == 0) responder(F("ERROR"), error, 2);
-    else if (strcmp(param, "P") == 0)     responder(F("P"), P, 2);
-    else if (strcmp(param, "I") == 0)     responder(F("I"), I, 2);
-    else if (strcmp(param, "D") == 0)     responder(F("D"), D, 2);
-    else if (strcmp(param, "PID") == 0)   responder(F("PID"), PID, 2);
-    else if (strcmp(param, "PWM") == 0)   responder(F("PWM"), pwm_out, 0);
-    else if (strcmp(param, "TS") == 0)    responder(F("TS"), Ts, 0);
-    else if (strcmp(param, "PPR") == 0)   responder(F("PPR"), ppr, 1);
-    else if (strcmp(param, "ALPHA") == 0) responder(F("ALPHA"), alpha, 2);
-    else if (strcmp(param, "LOG") == 0)   responder(F("LOG"), logOn, 0);
-    else if (strcmp(param, "ALL") == 0) {
-      responder(F("KP"), Kp);   responder(F("KI"), Ki);   responder(F("KD"), Kd);
-      responder(F("SP"), set_point, 1); responder(F("RPM"), read_value, 1);
-      responder(F("ERROR"), error, 2);  responder(F("PWM"), pwm_out, 0);
-      responder(F("TS"), Ts, 0); responder(F("PPR"), ppr, 1); responder(F("ALPHA"), alpha, 2);
-    }
-    else Serial.println(F("ERR: parametro desconocido"));
-  }
-  else Serial.println(F("ERR: comando desconocido (usa SET o READ)"));
 }
